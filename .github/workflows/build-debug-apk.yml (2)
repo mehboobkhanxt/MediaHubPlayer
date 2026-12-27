@@ -1,0 +1,84 @@
+name: Build Debug APK
+
+# Builds the debug APK from the newest MediaHub-*.zip in the repo root and
+# publishes it to a GitHub Release. Runs on every push to main and on manual
+# dispatch. Create this file in the repo at .github/workflows/build-debug-apk.yml
+# (same pattern as Music Player's workflow). No edit needed for future versions — it
+# always picks the newest MediaHub-<version>.zip.
+#
+# 2026-12-26 (v2): yml check — the Run #11/#12/#15 compile failures were NOT
+# caused by this file (they were Kotlin source errors: MediaScanner 'items',
+# onNotificationStarted, Builder setSmallIcon — all fixed in MediaHub 1.46.0).
+# Two small hardening changes only:
+#  - concurrency: two quick uploads no longer run overlapping builds that race
+#    on the same release tag (second run waits instead of clobbering the first).
+#  - Extract step fails with a clear message when no MediaHub-*.zip is present,
+#    instead of a cryptic `ls` error.
+#
+# 2026-12-27 (v3): SDK step fix — GitHub ChatBot deep-think check (Run
+# 51980371796 ke log se): `sdkmanager` ubuntu-latest par PATH mein nahi hota
+# (SDK preinstalled hai $ANDROID_HOME mein), is liye bare `sdkmanager` command
+# "command not found" se fail hota tha aur `|| true` us failure ko chhupa
+# deta tha. Ab full path use hota hai aur `|| true` HATA diya gaya hai —
+# SDK install ki asli failure ab step ko fail karegi (loud), chhup kar
+# aage nahi badhegi. Baaki sab v2 jaisa hai.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: mediahub-build-debug
+  cancel-in-progress: false
+
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Extract source zip
+        run: |
+          if ! ls MediaHub-*.zip >/dev/null 2>&1; then
+            echo "ERROR: no MediaHub-*.zip found in repo root. Upload the source zip first."
+            exit 1
+          fi
+          ZIP=$(ls MediaHub-*.zip | sort -V | tail -n 1)
+          echo "Using $ZIP"
+          unzip -o "$ZIP" -d src && ls src/MediaHub
+
+      - name: Build debug APK
+        working-directory: src/MediaHub
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Show APK
+        run: ls -lh src/MediaHub/app/build/outputs/apk/debug/
+
+      - name: Publish APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName "\K[^"]+' src/MediaHub/app/build.gradle)
+          TAG="v$VERSION"
+          APK="MediaHub-$VERSION-debug.apk"
+          cp src/MediaHub/app/build/outputs/apk/debug/app-debug.apk "$APK"
+          ls -lh "$APK"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" --title "MediaHub $VERSION (Debug)" --notes "Debug APK built by GitHub Actions from MediaHub-$VERSION.zip" "$APK"
+          fi
